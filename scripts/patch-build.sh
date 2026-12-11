@@ -53,6 +53,16 @@ done
 # ---- END OUR_PLUGINS_INJECT POST ----
 """
 s = s.replace(needle, post, 1)
+
+# world 失败时重跑 target/linux/install 并开 V=s，拿到真实错误（否则日志只有一行）
+world = 'make -j"$JOBS" world\n'
+assert world in s, 'make world line not found'
+s = s.replace(world, '''make -j"$JOBS" world || {
+\techo "=== world failed; rerun target/linux/install with V=s ===" >&2
+\tmake -j1 V=s target/linux/install || true
+\texit 1
+}
+''', 1)
 open(build, 'w', encoding='utf-8').write(s)
 PY
 fi
