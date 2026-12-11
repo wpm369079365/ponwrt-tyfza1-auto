@@ -29,6 +29,10 @@ cp -f "$ROOT/package/honk/files/honk.uci-defaults" "$PKG/files/honk.uci-defaults
 cp -f "$ROOT/package/honk/files/config.dae"       "$PKG/files/config.dae"
 cp -f "$ROOT/package/honk/files/honk-install"     "$PKG/files/honk-install"
 
+# TYFZA1 feed 没有 luci-app-honk，使用本仓库的轻量版（跳转 full 内置面板）
+rm -rf "$TREE/package/luci-app-honk"
+cp -a "$ROOT/package/luci-app-honk" "$TREE/package/luci-app-honk"
+
 # --- 2. 下载 full 核心并放进 files/，随固件编译进 /usr/bin/honk-core --------
 echo "[inject-honk] 下载 honk-core full 静态二进制..."
 TMP=$(mktemp -d)
