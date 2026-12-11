@@ -1,0 +1,217 @@
+name: Build TYFZA1 firmware (openclash / honk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream TYFZA1 ref (branch/tag/SHA)'
+        required: false
+        default: 'main'
+  schedule:
+    - cron: '30 19 * * *'   # 北京时间 03:30 每天检查
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tyfza1-auto-build
+  cancel-in-progress: false
+
+jobs:
+  matrix:
+    name: Resolve matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      json: ${{ steps.gen.outputs.json }}
+      upstream_sha: ${{ steps.up.outputs.sha }}
+      upstream_date: ${{ steps.up.outputs.date }}
+    steps:
+      - name: Resolve upstream SHA
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ inputs.upstream_ref || 'main' }}"
+          SHA=$(gh api "repos/LeoooChen/PonWRT-TYFZA1/commits/$REF" --jq .sha)
+          DATE=$(gh api "repos/LeoooChen/PonWRT-TYFZA1/commits/$REF" --jq .commit.committer.date)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "upstream: $SHA ($DATE)"
+      - name: Generate matrix
+        id: gen
+        run: |
+          echo 'json=[{"variant":"openclash"},{"variant":"honk"}]' >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.variant }})
+    needs: matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.json) }}
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm libbpf-dev pkg-config \
+            cmake libclang-dev binutils git curl ca-certificates jq \
+            libssl-dev zlib1g-dev gawk gettext unzip file libncurses-dev \
+            rsync patchelf python3 python3-pip
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup target add --toolchain 1.96.1 aarch64-unknown-linux-musl
+          echo "TYFZA1_CARGO=$(rustup which --toolchain 1.96.1 cargo)" >> "$GITHUB_ENV"
+
+      - name: Clone upstream TYFZA1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA="${{ needs.matrix.outputs.upstream_sha }}"
+          git clone https://github.com/LeoooChen/PonWRT-TYFZA1.git src
+          git -C src checkout "$SHA"
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: Obtain locked OpenWrt source
+        run: sh src/port/scripts/prepare.sh src/sources/openwrt
+
+      - name: Obtain runtime inputs and signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIT_SIGNING_KEY: ${{ secrets.TYFZA1_FIT_SIGNING_KEY }}
+        run: |
+          mkdir -p src/artifacts/runtime-inputs src/artifacts/signing
+          cd src
+          gh release download v0.1.0-alpha --repo LeoooChen/PonWRT-TYFZA1 \
+            --pattern tyfza1-runtime-inputs-v1.tar.gz --dir artifacts
+          tar -xzf artifacts/tyfza1-runtime-inputs-v1.tar.gz -C artifacts/runtime-inputs
+          umask 077
+          if [ -n "$FIT_SIGNING_KEY" ]; then
+            printf '%s\n' "$FIT_SIGNING_KEY" > artifacts/signing/dev.key
+          else
+            curl --fail --location --retry 3 --connect-timeout 15 --max-time 60 \
+              https://raw.githubusercontent.com/jameywine/GPL-for-GP3000/5090fbcb6ba743dd7b1314811ef557bad0460147/bootloader/Verified_Boot/verifed_key_06-04-2020/dev.key \
+              --output artifacts/signing/dev.key
+            echo 'bea80932793531fe263f62bf4de3ee95754ea7b9766eda23a418c22f06ce127f  artifacts/signing/dev.key' | sha256sum -c -
+          fi
+          openssl req -new -x509 -key artifacts/signing/dev.key \
+            -out artifacts/signing/dev.crt -subj /CN=TYFZA1-FIT -days 3650
+          umask 022
+
+      - name: Configure feeds (add immortalwrt for openclash/openlist/vlmcsd)
+        working-directory: src
+        run: |
+          # prepare_luci_feeds.sh 会 cp configs/feeds.conf -> tree，并 feeds update/install
+          # 追加 immortalwrt 源；注意 prepare_luci_feeds.sh 里 feeds install 用 "$PACKAGES"
+          # 来自 .config 的 CONFIG_PACKAGE_*，所以插件必须先进 .config（下一步 patch-build 处理）
+          cat >> configs/feeds.conf <<'EOF'
+          src-git immortalwrt_luci https://github.com/immortalwrt/luci.git
+          src-git immortalwrt_packages https://github.com/immortalwrt/packages.git
+          EOF
+          echo "[feeds] 当前 feeds.conf:"
+          cat configs/feeds.conf
+
+      - name: Patch build script (inject plugins + BTF options)
+        run: |
+          bash builder/scripts/patch-build.sh src builder "${{ matrix.variant }}"
+
+      - name: Inject honk package and files
+        if: ${{ matrix.variant == 'honk' }}
+        run: |
+          BUILDER="$PWD/builder"
+          cd src
+          # 注入 honk 包（含预编译 full 核心进固件）
+          bash "$BUILDER/scripts/inject-honk.sh" sources/openwrt "$BUILDER"
+          # 覆写定制 files（门控脚本 + uci-defaults）
+          mkdir -p sources/openwrt/files
+          cp -a "$BUILDER/files/." sources/openwrt/files/
+
+      - name: Inject openclash-variant files (no honk gate)
+        if: ${{ matrix.variant == 'openclash' }}
+        run: |
+          mkdir -p src/sources/openwrt/files
+          # openclash 变体不放 honk 门控脚本（避免混淆）
+          echo "[openclash] 无 honk 门控，保持原厂 flow offload"
+
+      - name: Build firmware
+        env:
+          TYFZA1_RUNTIME_INPUTS: ${{ github.workspace }}/src/artifacts/runtime-inputs
+          TYFZA1_SIGNING_KEYS: ${{ github.workspace }}/src/artifacts/signing
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          cd src
+          sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee "artifacts/build-${{ matrix.variant }}.log"
+
+      - name: Collect and verify artifacts
+        run: |
+          echo "=== 产物 ==="
+          find src -path '*/bin/targets/*' -type f \( -name '*.itb' -o -name '*.bin' -o -name '*.manifest' \) 2>/dev/null | head -60
+          echo "=== 插件校验（从 manifest）==="
+          MF=$(find src -path '*/bin/targets/*' -name '*.manifest' 2>/dev/null | head -1)
+          if [ -n "$MF" ]; then
+            grep -iE 'honk|openclash|vlmcsd|ddns|openlist' "$MF" | head -20 || true
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.variant }}
+          path: src/artifacts/build-*.log
+          if-no-files-found: ignore
+
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.variant }}
+          path: |
+            src/**/bin/targets/**/*.itb
+            src/**/bin/targets/**/*.bin
+            src/**/bin/targets/**/*.manifest
+          if-no-files-found: warn
+
+  release:
+    name: Publish Release
+    needs: [matrix, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fw-*
+          path: artifacts
+          merge-multiple: true
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(date -u '+%Y.%m.%d-%H%M')"
+          UP_SHA="${{ needs.matrix.outputs.upstream_sha }}"
+          UP_DATE="${{ needs.matrix.outputs.upstream_date }}"
+          BODY=$(cat <<EOF
+          自动构建 TYFZA1 固件（基于 LeoooChen/PonWRT-TYFZA1 最新源码）
+
+          upstream: $UP_SHA
+          upstream-date: $UP_DATE
+
+          变体:
+          - openclash: openclash + kms(vlmcsd) + ddns + openlist
+          - honk-full: honk(full 核心预编译进固件) + kms + ddns + openlist
+            · 直连流量走 RTL9617C 硬件加速，代理流走 CPU
+            · 关闭 honk 完全恢复原厂防火墙与硬件卸载
+
+          注: 首次构建，插件来自 immortalwrt feed，若有编译问题见 Actions 日志。
+          EOF
+          )
+          gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" --notes "$BODY"
+          echo "Released $TAG"
