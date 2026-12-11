@@ -78,4 +78,17 @@ if grep -qE "ui:[[:space:]]*'/etc/honk/data/doona-lite'" "$PKG/files/config.dae"
 	echo "[inject-honk] config.dae ui -> embedded"
 fi
 
+# --- 4. 去掉 TYFZA1 feed 里不存在的 v2ray geodata 依赖 -------------------
+# full 核心内置 UI，默认配置也是全部直连，不依赖 geoip/geosite.dat。
+python3 - "$PKG/Makefile" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+s = s.replace(' +v2ray-geoip +v2ray-geosite', '', 1)
+s = s.replace('\t$(LN) ../v2ray/geoip.dat $(1)/usr/share/honk/geoip.dat\n', '', 1)
+s = s.replace('\t$(LN) ../v2ray/geosite.dat $(1)/usr/share/honk/geosite.dat\n', '', 1)
+open(p, 'w', encoding='utf-8').write(s)
+PY
+echo "[inject-honk] 已移除 v2ray-geoip/geosite 依赖"
+
 echo "[inject-honk] 完成"

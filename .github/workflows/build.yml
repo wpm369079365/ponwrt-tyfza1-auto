@@ -144,18 +144,23 @@ jobs:
           TYFZA1_RUNTIME_INPUTS: ${{ github.workspace }}/src/artifacts/runtime-inputs
           TYFZA1_SIGNING_KEYS: ${{ github.workspace }}/src/artifacts/signing
         run: |
+          set -o pipefail
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           cd src
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee "artifacts/build-${{ matrix.variant }}.log"
 
       - name: Collect and verify artifacts
         run: |
-          echo "=== 产物 ==="
-          find src -path '*/bin/targets/*' -type f \( -name '*.itb' -o -name '*.bin' -o -name '*.manifest' \) 2>/dev/null | head -60
-          echo "=== 插件校验（从 manifest）==="
-          MF=$(find src -path '*/bin/targets/*' -name '*.manifest' 2>/dev/null | head -1)
-          if [ -n "$MF" ]; then
-            grep -iE 'honk|openclash|vlmcsd|ddns|openlist' "$MF" | head -20 || true
+          set -euo pipefail
+          cd src
+          sh scripts/package_release.sh sources/openwrt artifacts/release
+          echo "=== 打包产物 ==="
+          ls -lh artifacts/release
+          echo "=== 插件校验（从 .config）==="
+          if [ "${{ matrix.variant }}" = "openclash" ]; then
+            grep -E '^CONFIG_PACKAGE_(luci-app-openclash|luci-app-vlmcsd|luci-app-ddns|luci-app-openlist)=y$' sources/openwrt/.config
+          else
+            grep -E '^CONFIG_PACKAGE_(honk|luci-app-honk|luci-app-vlmcsd|luci-app-ddns|luci-app-openlist)=y$' sources/openwrt/.config
           fi
 
       - name: Upload build log
@@ -171,11 +176,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fw-${{ matrix.variant }}
-          path: |
-            src/**/bin/targets/**/*.itb
-            src/**/bin/targets/**/*.bin
-            src/**/bin/targets/**/*.manifest
-          if-no-files-found: warn
+          path: src/artifacts/release/*
+          if-no-files-found: error
 
   release:
     name: Publish Release
@@ -211,7 +213,13 @@ jobs:
           注: 首次构建，插件来自 immortalwrt feed，若有编译问题见 Actions 日志。
           EOF
           )
-          gh release create "$TAG" artifacts/* \
+          shopt -s nullglob
+          FILES=(artifacts/*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No firmware artifacts to release" >&2
+            exit 1
+          fi
+          gh release create "$TAG" "${FILES[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes "$BODY"
           echo "Released $TAG"
