@@ -40,14 +40,8 @@ needle = 'make defconfig\n'
 assert needle in s, 'make defconfig not found in build.sh'
 post = """make defconfig
 # ---- OUR_PLUGINS_INJECT POST ----
-# honk full/eBPF 需要的 BTF 选项
-printf '%s\\n' \\
-	'CONFIG_BPF=y' \\
-	'CONFIG_BPF_SYSCALL=y' \\
-	'CONFIG_BPF_JIT=y' \\
-	'CONFIG_DEBUG_INFO_BTF=y' \\
-	>> .config
-make defconfig
+# 上游 tyfza1-boot.config 已带 CONFIG_KERNEL_DEBUG_INFO_BTF=y，
+# 不额外注入 CONFIG_DEBUG_INFO_BTF（无效符号会让 target/linux 安装失败）。
 # 硬校验：目标插件必须真的被选中
 """
 if variant == 'openclash':
