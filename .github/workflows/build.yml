@@ -117,7 +117,7 @@ jobs:
           echo "[feeds] 当前 feeds.conf:"
           cat configs/feeds.conf
 
-      - name: Patch build script (inject plugins + BTF options)
+      - name: Patch build script (inject plugins)
         run: |
           bash builder/scripts/patch-build.sh src builder "${{ matrix.variant }}"
 
@@ -126,7 +126,7 @@ jobs:
         run: |
           BUILDER="$PWD/builder"
           cd src
-          # 注入 honk 包（含预编译 full 核心进固件）
+          # 注入 honk 包（核心不预编译，用户在路由器上执行 honk-install 自行下载）
           bash "$BUILDER/scripts/inject-honk.sh" sources/openwrt "$BUILDER"
           # 覆写定制 files（门控脚本 + uci-defaults）
           mkdir -p sources/openwrt/files
@@ -206,9 +206,11 @@ jobs:
 
           变体:
           - openclash: openclash + kms(vlmcsd) + ddns + openlist
-          - honk-full: honk(full 核心预编译进固件) + kms + ddns + openlist
+          - honk: honk 框架 + kms + ddns + openlist（核心不预编译，需自行安装）
+            · 首次使用请在路由器执行 honk-install 下载 full 核心，或在 LuCI 面板安装
             · 直连流量走 RTL9617C 硬件加速，代理流走 CPU
             · 关闭 honk 完全恢复原厂防火墙与硬件卸载
+            · 核心版本可随时用 honk-install 自行更新
 
           注: 首次构建，插件来自 immortalwrt feed，若有编译问题见 Actions 日志。
           EOF
